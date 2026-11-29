@@ -1,4 +1,3 @@
-
 import React, { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import * as braintree from "braintree-web";
@@ -15,10 +14,12 @@ function Checkout() {
     const [statusMessage, setStatusMessage] = useState("");
     const [processing, setProcessing] = useState(false);
     const [isHostedFieldsReady, setIsHostedFieldsReady] = useState(false);
-    const [paymentId, setPaymentId] = useState(null);
     const [orderId, setOrderId] = useState(null);
-    const [idempotencyKey, setIdempotencyKey] = useState(null);
+    const [checkoutSessionId, setCheckoutSessionId] = useState(null);
+    const [latestPaymentStatus, setLatestPaymentStatus] = useState(null);
+    const [latestPaymentId, setLatestPaymentId] = useState(null);
     const [checkoutComplete, setCheckoutComplete] = useState(false);
+    const [orderSnapshot, setOrderSnapshot] = useState(null);
 
     const hostedFieldsRef = useRef(null);
 
@@ -40,6 +41,18 @@ function Checkout() {
     useEffect(() => {
         let isCancelled = false;
 
+        const applyCheckoutSession = (session) => {
+            if (!session?.orderId || isCancelled) {
+                return;
+            }
+
+            setCheckoutSessionId(session.checkoutSessionId);
+            setOrderId(session.orderId);
+            setOrderSnapshot(session.order || null);
+            setLatestPaymentStatus(session.latestPayment?.status || null);
+            setLatestPaymentId(session.latestPayment?.id || null);
+        };
+
         const loadCheckoutData = async () => {
             try {
                 const [cartResponse, productsResponse] = await Promise.all([
@@ -47,12 +60,50 @@ function Checkout() {
                     API.get("/api/products"),
                 ]);
 
-                if (!isCancelled) {
-                    setCart(cartResponse.data || { items: [] });
-                    setProducts(productsResponse.data || []);
+                if (isCancelled) {
+                    return;
+                }
+
+                const loadedCart = cartResponse.data || { items: [] };
+
+                setCart(loadedCart);
+                setProducts(productsResponse.data || []);
+
+                if (loadedCart.items?.length > 0) {
+                    // Always send the current cart.
+                    // The backend decides whether to update the existing
+                    // draft Order, reuse a failed-payment Order, or create
+                    // a new checkout session.
+                    const items = loadedCart.items.map((item) => ({
+                        productId: item.productId,
+                        quantity: item.quantity,
+                    }));
+
+                    const sessionResponse = await API.post(
+                        "/api/checkout-sessions",
+                        { items }
+                    );
+
+                    applyCheckoutSession(sessionResponse?.data);
+                } else {
+                    // The cart is empty, but the customer may have an
+                    // existing durable checkout session to recover.
+                    try {
+                        const activeResponse = await API.get(
+                            "/api/checkout-sessions/active"
+                        );
+
+                        applyCheckoutSession(activeResponse?.data);
+                    } catch (activeError) {
+                        if (activeError?.response?.status !== 404) {
+                            throw activeError;
+                        }
+                    }
                 }
             } catch (error) {
                 if (!isCancelled) {
+                    console.error("Checkout initialization failed:", error);
+
                     setInitError(
                         "Unable to load your cart. Please refresh and try again."
                     );
@@ -72,7 +123,10 @@ function Checkout() {
     }, []);
 
     useEffect(() => {
-        if (!cart?.items?.length) {
+        const hasCheckoutDisplay =
+            orderSnapshot?.items?.length || cart?.items?.length;
+
+        if (!hasCheckoutDisplay) {
             setIsHostedFieldsReady(false);
             return undefined;
         }
@@ -90,7 +144,8 @@ function Checkout() {
                     "/api/payments/client-token"
                 );
 
-                const clientToken = clientTokenResponse?.data?.clientToken;
+                const clientToken =
+                    clientTokenResponse?.data?.clientToken;
 
                 if (!clientToken) {
                     throw new Error("Client token unavailable.");
@@ -151,7 +206,6 @@ function Checkout() {
 
                 hostedFieldsRef.current = hostedFields;
                 setIsHostedFieldsReady(true);
-
             } catch (error) {
                 if (!isCancelled) {
                     setIsHostedFieldsReady(false);
@@ -172,7 +226,7 @@ function Checkout() {
                 teardownHostedFields(hostedFieldsRef.current);
             }
         };
-    }, [cart?.items?.length]);
+    }, [cart?.items?.length, orderSnapshot?.items?.length]);
 
     const generateIdempotencyKey = () => {
         if (typeof crypto !== "undefined" && crypto.randomUUID) {
@@ -185,11 +239,11 @@ function Checkout() {
     };
 
     const createOrderFromCart = async () => {
-        if (!cart?.items?.length) {
+        if (!cart?.items?.length && !orderSnapshot?.items?.length) {
             throw new Error("Cart is empty.");
         }
 
-        if (orderId) {
+        if (checkoutSessionId && orderId) {
             return orderId;
         }
 
@@ -200,53 +254,25 @@ function Checkout() {
             })),
         };
 
-        setStatusMessage("Creating your order...");
+        setStatusMessage("Recovering or creating your checkout...");
 
-        const orderResponse = await API.post(
-            "/api/orders",
+        const sessionResponse = await API.post(
+            "/api/checkout-sessions",
             orderPayload
         );
 
-        const createdOrderId = orderResponse?.data?.id;
+        const session = sessionResponse?.data;
 
-        if (!createdOrderId) {
-            throw new Error("Order could not be created.");
+        if (!session?.orderId) {
+            throw new Error("Checkout session could not be created.");
         }
 
-        setOrderId(createdOrderId);
+        setCheckoutSessionId(session.checkoutSessionId);
+        setOrderId(session.orderId);
+        setLatestPaymentStatus(session.latestPayment?.status || null);
+        setLatestPaymentId(session.latestPayment?.id || null);
 
-        return createdOrderId;
-    };
-
-    const createOrReusePaymentAttempt = async (resolvedOrderId) => {
-        if (paymentId && idempotencyKey) {
-            return { paymentId, idempotencyKey };
-        }
-
-        const generatedKey = generateIdempotencyKey();
-
-        setIdempotencyKey(generatedKey);
-
-        const paymentAttemptResponse = await API.post(
-            "/api/payments",
-            {
-                orderId: resolvedOrderId,
-                idempotencyKey: generatedKey,
-            }
-        );
-
-        const createdPaymentId = paymentAttemptResponse?.data?.id;
-
-        if (!createdPaymentId) {
-            throw new Error("Payment attempt could not be initialized.");
-        }
-
-        setPaymentId(createdPaymentId);
-
-        return {
-            paymentId: createdPaymentId,
-            idempotencyKey: generatedKey,
-        };
+        return session.orderId;
     };
 
     const handlePlaceOrder = async () => {
@@ -261,17 +287,35 @@ function Checkout() {
             return;
         }
 
+        if (
+            latestPaymentStatus === "PROCESSING" ||
+            latestPaymentStatus === "UNKNOWN"
+        ) {
+            setTokenizationError(
+                "Payment outcome is being verified. Please wait before trying again."
+            );
+            return;
+        }
+
+        if (latestPaymentStatus === "SUCCESS") {
+            setTokenizationError(
+                "Payment has already succeeded for this checkout."
+            );
+            return;
+        }
+
         setProcessing(true);
         setTokenizationError("");
         setStatusMessage("");
 
         try {
+            // Resolve the durable draft order first. This does not create a
+            // payment attempt; it only ensures we have the order ID to submit.
             const resolvedOrderId = await createOrderFromCart();
 
-            const { paymentId: createdPaymentId } =
-                await createOrReusePaymentAttempt(resolvedOrderId);
-
-            setStatusMessage("Creating a secure payment session...");
+            // Tokenize BEFORE calling the payment endpoint. Invalid card fields
+            // therefore fail without creating a payment-attempt row.
+            setStatusMessage("Validating card details securely...");
 
             let nonce;
 
@@ -284,7 +328,6 @@ function Checkout() {
                 if (!nonce || nonce.trim() === "") {
                     throw new Error("Card tokenization failed.");
                 }
-
             } catch (tokenizationException) {
                 setStatusMessage("");
                 setTokenizationError(
@@ -294,20 +337,34 @@ function Checkout() {
                 return;
             }
 
-            setStatusMessage("Submitting payment...");
+            const idempotencyKey = generateIdempotencyKey();
 
-            const processResponse = await API.post(
-                `/api/payments/${createdPaymentId}/process`,
+            setStatusMessage("Submitting payment securely...");
+
+            // One backend request creates the payment attempt and starts
+            // processing it. The backend uses this idempotency key to protect
+            // against duplicate submissions.
+            const paymentResponse = await API.post(
+                "/api/payments/submit",
                 {
+                    orderId: resolvedOrderId,
+                    idempotencyKey,
                     paymentMethodNonce: nonce,
                 }
             );
 
-            const result = processResponse?.data;
+            const result = paymentResponse?.data;
+            const paymentId =
+                result?.id ?? result?.paymentId ?? null;
+
+            if (paymentId) {
+                setLatestPaymentId(paymentId);
+            }
 
             if (result?.status === "SUCCESS") {
                 // Payment is confirmed. Never submit it again.
                 setCheckoutComplete(true);
+                setLatestPaymentStatus("SUCCESS");
 
                 let cartCleared = true;
 
@@ -329,7 +386,7 @@ function Checkout() {
                     replace: true,
                     state: {
                         orderId: resolvedOrderId,
-                        amount: subtotal,
+                        amount: snapshotSubtotal ?? subtotal,
                         cartCleared,
                     },
                 });
@@ -338,31 +395,60 @@ function Checkout() {
             }
 
             if (result?.status === "FAILED") {
+                setLatestPaymentStatus("FAILED");
                 setStatusMessage(
                     "Your payment could not be completed. Please check your card details or try another payment method."
                 );
                 return;
             }
 
+            if (
+                result?.status === "PROCESSING" ||
+                result?.status === "UNKNOWN"
+            ) {
+                setLatestPaymentStatus(result.status);
+            }
+
             setStatusMessage(
                 "Payment outcome is being verified. Please do not submit another payment until the result is confirmed."
             );
-
         } catch (error) {
             const message =
                 error?.response?.data?.message ||
                 error?.message ||
                 "Payment could not be processed. Please try again.";
 
+            const responseStatus = error?.response?.data?.status;
+
+            const responsePaymentId =
+                error?.response?.data?.id ??
+                error?.response?.data?.paymentId ??
+                null;
+
+            if (responsePaymentId) {
+                setLatestPaymentId(responsePaymentId);
+            }
+
+            if (responseStatus === "FAILED") {
+                setLatestPaymentStatus("FAILED");
+                setStatusMessage(
+                    "Your payment could not be completed. Please check your card details or try another payment method."
+                );
+                setTokenizationError("");
+                return;
+            }
+
             const isAmbiguous =
                 error?.response?.status === 503 ||
-                error?.code === "ERR_NETWORK";
+                error?.code === "ERR_NETWORK" ||
+                error?.code === "ECONNABORTED";
 
             if (
                 isAmbiguous ||
                 message.toLowerCase().includes("verify") ||
                 message.toLowerCase().includes("another payment yet")
             ) {
+                setLatestPaymentStatus("UNKNOWN");
                 setStatusMessage(
                     "Payment outcome is being verified. Please do not submit another payment until the result is confirmed."
                 );
@@ -372,13 +458,24 @@ function Checkout() {
             }
 
             setTokenizationError(message);
-
         } finally {
             setProcessing(false);
         }
     };
 
-    const items = cart?.items || [];
+    const items = orderSnapshot?.items?.length
+        ? orderSnapshot.items.map((item) => ({
+            productId: item.productId,
+            quantity: item.quantity,
+            name: item.productName,
+            unitPrice: Number(item.unitPrice || 0),
+        }))
+        : (cart?.items || []);
+
+    const snapshotSubtotal =
+        orderSnapshot?.totalAmount != null
+            ? Number(orderSnapshot.totalAmount)
+            : null;
 
     const productMap = products.reduce((map, product) => {
         map[product.id] = product;
@@ -416,7 +513,6 @@ function Checkout() {
     return (
         <div className="page-shell">
             <div className="content-container checkout-layout">
-
                 <div className="checkout-card summary-card">
                     <div className="section-header checkout-header">
                         <div>
@@ -427,7 +523,11 @@ function Checkout() {
 
                     {items.map((item, index) => {
                         const product = productMap[item.productId] || {};
-                        const unitPrice = Number(product.price || 0);
+
+                        const unitPrice = orderSnapshot?.items?.length
+                            ? item.unitPrice
+                            : Number(product.price || 0);
+
                         const lineTotal = unitPrice * item.quantity;
 
                         return (
@@ -437,14 +537,20 @@ function Checkout() {
                             >
                                 <div>
                                     <h3>
-                                        {product.name || `Product ${item.productId}`}
+                                        {item.name ||
+                                            product.name ||
+                                            `Product ${item.productId}`}
                                     </h3>
                                     <p>Quantity: {item.quantity}</p>
                                 </div>
 
                                 <div className="checkout-item-pricing">
-                                    <span>${unitPrice.toFixed(2)} each</span>
-                                    <strong>${lineTotal.toFixed(2)}</strong>
+                                    <span>
+                                        ${unitPrice.toFixed(2)} each
+                                    </span>
+                                    <strong>
+                                        ${lineTotal.toFixed(2)}
+                                    </strong>
                                 </div>
                             </div>
                         );
@@ -452,7 +558,9 @@ function Checkout() {
 
                     <div className="checkout-total-row">
                         <span>Total</span>
-                        <strong>${subtotal.toFixed(2)}</strong>
+                        <strong>
+                            ${(snapshotSubtotal ?? subtotal).toFixed(2)}
+                        </strong>
                     </div>
                 </div>
 
@@ -470,8 +578,13 @@ function Checkout() {
 
                     <div className="hosted-fields">
                         <div className="hosted-field">
-                            <label htmlFor="card-number">Card Number</label>
-                            <div id="card-number" className="braintree-input" />
+                            <label htmlFor="card-number">
+                                Card Number
+                            </label>
+                            <div
+                                id="card-number"
+                                className="braintree-input"
+                            />
                         </div>
 
                         <div className="hosted-field-row">
@@ -486,22 +599,33 @@ function Checkout() {
                             </div>
 
                             <div className="hosted-field">
-                                <label htmlFor="cvv">CVV</label>
-                                <div id="cvv" className="braintree-input" />
+                                <label htmlFor="cvv">
+                                    CVV
+                                </label>
+                                <div
+                                    id="cvv"
+                                    className="braintree-input"
+                                />
                             </div>
                         </div>
                     </div>
 
                     {initError && (
-                        <div className="error-box">{initError}</div>
+                        <div className="error-box">
+                            {initError}
+                        </div>
                     )}
 
                     {tokenizationError && (
-                        <div className="error-box">{tokenizationError}</div>
+                        <div className="error-box">
+                            {tokenizationError}
+                        </div>
                     )}
 
                     {statusMessage && (
-                        <div className="success-box">{statusMessage}</div>
+                        <div className="success-box">
+                            {statusMessage}
+                        </div>
                     )}
 
                     <button
@@ -511,10 +635,15 @@ function Checkout() {
                             processing ||
                             !!initError ||
                             !isHostedFieldsReady ||
-                            checkoutComplete
+                            checkoutComplete ||
+                            latestPaymentStatus === "PROCESSING" ||
+                            latestPaymentStatus === "UNKNOWN" ||
+                            latestPaymentStatus === "SUCCESS"
                         }
                     >
-                        {processing ? "Processing..." : "Place Order"}
+                        {processing
+                            ? "Processing..."
+                            : "Place Order"}
                     </button>
                 </div>
             </div>
