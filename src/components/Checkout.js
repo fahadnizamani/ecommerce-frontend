@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import * as braintree from "braintree-web";
 import API from "../services/api";
@@ -22,6 +22,35 @@ function Checkout() {
     const [orderSnapshot, setOrderSnapshot] = useState(null);
 
     const hostedFieldsRef = useRef(null);
+    const submissionInProgressRef = useRef(false);
+    const idempotencyKeyRef = useRef({ orderId: null, key: null });
+
+    const generateIdempotencyKey = useCallback(() => {
+        if (typeof crypto !== "undefined" && crypto.randomUUID) {
+            return crypto.randomUUID();
+        }
+
+        return `checkout-${Date.now()}-${Math.random()
+            .toString(16)
+            .slice(2)}`;
+    }, []);
+
+    const getIdempotencyKey = useCallback(
+        (currentOrderId) => {
+            if (
+                idempotencyKeyRef.current.orderId !== currentOrderId ||
+                !idempotencyKeyRef.current.key
+            ) {
+                idempotencyKeyRef.current = {
+                    orderId: currentOrderId,
+                    key: generateIdempotencyKey(),
+                };
+            }
+
+            return idempotencyKeyRef.current.key;
+        },
+        [generateIdempotencyKey]
+    );
 
     const teardownHostedFields = async (instance = hostedFieldsRef.current) => {
         if (!instance) {
@@ -45,6 +74,8 @@ function Checkout() {
             if (!session?.orderId || isCancelled) {
                 return;
             }
+
+            getIdempotencyKey(session.orderId);
 
             setCheckoutSessionId(session.checkoutSessionId);
             setOrderId(session.orderId);
@@ -120,7 +151,7 @@ function Checkout() {
         return () => {
             isCancelled = true;
         };
-    }, []);
+    }, [getIdempotencyKey]);
 
     useEffect(() => {
         const hasCheckoutDisplay =
@@ -228,16 +259,6 @@ function Checkout() {
         };
     }, [cart?.items?.length, orderSnapshot?.items?.length]);
 
-    const generateIdempotencyKey = () => {
-        if (typeof crypto !== "undefined" && crypto.randomUUID) {
-            return crypto.randomUUID();
-        }
-
-        return `checkout-${Date.now()}-${Math.random()
-            .toString(16)
-            .slice(2)}`;
-    };
-
     const createOrderFromCart = async () => {
         if (!cart?.items?.length && !orderSnapshot?.items?.length) {
             throw new Error("Cart is empty.");
@@ -267,6 +288,8 @@ function Checkout() {
             throw new Error("Checkout session could not be created.");
         }
 
+        getIdempotencyKey(session.orderId);
+
         setCheckoutSessionId(session.checkoutSessionId);
         setOrderId(session.orderId);
         setLatestPaymentStatus(session.latestPayment?.status || null);
@@ -276,7 +299,11 @@ function Checkout() {
     };
 
     const handlePlaceOrder = async () => {
-        if (processing || checkoutComplete) {
+        if (
+            submissionInProgressRef.current ||
+            processing ||
+            checkoutComplete
+        ) {
             return;
         }
 
@@ -304,6 +331,7 @@ function Checkout() {
             return;
         }
 
+        submissionInProgressRef.current = true;
         setProcessing(true);
         setTokenizationError("");
         setStatusMessage("");
@@ -337,7 +365,7 @@ function Checkout() {
                 return;
             }
 
-            const idempotencyKey = generateIdempotencyKey();
+            const idempotencyKey = getIdempotencyKey(resolvedOrderId);
 
             setStatusMessage("Submitting payment securely...");
 
@@ -459,6 +487,7 @@ function Checkout() {
 
             setTokenizationError(message);
         } finally {
+            submissionInProgressRef.current = false;
             setProcessing(false);
         }
     };
